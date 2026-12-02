@@ -1,6 +1,12 @@
 package com.example.shortdrama.series
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.toList
+import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
+import org.springframework.web.server.ResponseStatusException
 
 data class SeriesDetail(
     val series: Series,
@@ -14,12 +20,22 @@ class SeriesDetailService(
     private val episodeRepository: EpisodeRepository,
     private val watchHistoryRepository: WatchHistoryRepository,
 ) {
-    // 직접 작성해 볼 부분. 규칙은 SeriesDetailServiceTest가 정한다.
-    // 1) 작품이 없으면 404 (ResponseStatusException)
-    // 2) 회차 목록과 내 시청 기록은 async로 동시에 조회
-    // 3) 회차 목록 조회가 실패하면 상세 전체가 실패 (시청 기록 조회는 취소)
-    // 4) 시청 기록 조회가 실패하면 빈 시청 기록으로 응답 (부가 정보라서)
     suspend fun getDetail(seriesId: Long, userId: Long): SeriesDetail {
-        TODO("직접 작성")
+        val series = seriesRepository.findById(seriesId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND)
+        // coroutineScope: 회차 목록(필수)이 실패하면 시청 기록 조회도 같이 취소하고 예외를 올린다.
+        return coroutineScope {
+            val episodes = async { episodeRepository.findBySeriesIdOrderByEpisodeNo(seriesId).toList() }
+            // 시청 기록은 부가 정보라 실패를 async 안에서 삼킨다. 예외가 스코프로 안 나가니 supervisorScope가 필요 없다.
+            val history = async {
+                try {
+                    watchHistoryRepository.findByUserIdAndSeriesId(userId, seriesId).toList()
+                } catch (e: CancellationException) {
+                    throw e // 취소까지 삼키면 회차 실패 시 이 코루틴이 안 멈춘다 (runCatching을 안 쓴 이유)
+                } catch (e: Exception) {
+                    emptyList()
+                }
+            }
+            SeriesDetail(series, episodes.await(), history.await())
+        }
     }
 }
